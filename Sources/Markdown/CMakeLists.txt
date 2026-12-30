@@ -15,6 +15,7 @@ add_library(Markdown
   Base/Markup.swift
   Base/MarkupChildren.swift
   Base/MarkupData.swift
+  Base/ParserReferenceDefinition.swift
   Base/PlainTextConvertibleMarkup.swift
   Base/RawMarkup.swift
   "Block Nodes/Block Container Blocks/Doxygen Commands/DoxygenDiscussion.swift"
@@ -59,6 +60,7 @@ add_library(Markdown
   Parser/CommonMarkConverter.swift
   Parser/LazySplitLines.swift
   Parser/ParseOptions.swift
+  Parser/ParsedStructure.swift
   Parser/RangeAdjuster.swift
   Parser/RangerTracker.swift
   Rewriter/MarkupRewriter.swift

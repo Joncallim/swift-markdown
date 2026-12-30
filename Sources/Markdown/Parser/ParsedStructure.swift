@@ -28,7 +28,7 @@ public struct ParsedStructure {
 
         public var isBlock: Bool {
             switch kind {
-            case .blockQuote, .paragraph, .orderedList, .unorderedList, .listItem, .thematicBreak,
+            case .document, .blockQuote, .paragraph, .orderedList, .unorderedList, .listItem, .thematicBreak,
                  .htmlBlock, .heading, .code, .table, .otherBlock:
                 return true
             default:

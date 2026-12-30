@@ -28,13 +28,18 @@ struct ParsedStructureTests {
             let projected = ParsedStructure(parsing: input)
             let document = Document(parsing: input)
             let expected = ParsedStructure(document)
-            var remaining = [(projected.root, expected.root)]
-            while let (actual, reference) = remaining.popLast() {
+            var remaining: [(ParsedStructure.Node, ParsedStructure.Node, Markup)] = [
+                (projected.root, expected.root, document)
+            ]
+            while let (actual, reference, markup) = remaining.popLast() {
                 #expect(actual.kind == reference.kind)
                 #expect(actual.range == reference.range)
-                #expect(actual.isBlock == reference.isBlock)
+                try #require(actual.isBlock == (markup is BlockMarkup))
                 try #require(actual.children.count == reference.children.count)
-                remaining.append(contentsOf: zip(actual.children, reference.children))
+                try #require(markup.childCount == actual.children.count)
+                for (index, child) in markup.children.enumerated() {
+                    remaining.append((actual.children[index], reference.children[index], child))
+                }
             }
             let records = try #require(projected.references)
             let definitions = try #require(document.parserReferenceDefinitions)
