@@ -8,6 +8,7 @@
  See https://swift.org/CONTRIBUTORS.txt for Swift project authors
 */
 // MostlyText downstream: preserve parser-owned reference source metadata.
+// Dec 2026: share the parser with a read-only structural projection.
 
 
 import cmark_gfm
@@ -636,6 +637,15 @@ struct MarkupParser {
     }
 
     static func parseString(_ string: String, source: URL?, options: ParseOptions) -> Document {
+        withParsedDocument(string, source: source, options: options, read: materialize)
+    }
+
+    // Both consumers get the same parser configuration and original-coordinate
+    // state. Only the projection changes. The tree belongs to this call.
+    private static func withParsedDocument<Result>(
+        _ string: String, source: URL?, options: ParseOptions,
+        read: (MarkupConverterState) -> Result
+    ) -> Result {
         cmark_gfm_core_extensions_ensure_registered()
 
         var cmarkOptions = CMARK_OPT_TABLE_SPANS
@@ -656,6 +666,15 @@ struct MarkupParser {
         let initialState = MarkupConverterState(source: source, iterator: cmark_iter_new(rawDocument), event: CMARK_EVENT_NONE, node: nil, options: options, headerSeen: false, pendingTableBody: nil).next()
         precondition(initialState.event == CMARK_EVENT_ENTER)
         precondition(initialState.nodeType == .document)
+        defer {
+            cmark_node_free(rawDocument)
+            cmark_iter_free(initialState.iterator)
+            cmark_parser_free(parser)
+        }
+        return read(initialState)
+    }
+
+    private static func materialize(_ initialState: MarkupConverterState) -> Document {
         let conversion = convertAnyElement(initialState)
         guard case .document = conversion.result.data else {
             fatalError("cmark top-level conversion didn't produce a RawMarkup.document")
@@ -668,11 +687,7 @@ struct MarkupParser {
 
         precondition(initialState.node != nil)
 
-        let definitions = referenceDefinitions(in: rawDocument, state: initialState)
-        cmark_node_free(initialState.node)
-        cmark_iter_free(finalState.iterator)
-        cmark_parser_free(parser)
-
+        let definitions = referenceDefinitions(in: initialState.node, state: initialState)
         let data = _MarkupData(AbsoluteRawMarkup(markup: conversion.result,
                                                 metadata: MarkupMetadata(id: .newRoot(), indexInParent: 0)))
         var result = makeMarkup(data) as! Document
@@ -680,5 +695,110 @@ struct MarkupParser {
         result._parserReferenceIdentity = result._data.id
         return result
     }
-}
 
+    static func parseStructure(_ string: String) -> ParsedStructure {
+        withParsedDocument(string, source: nil, options: []) { initialState in
+            guard let node = initialState.node, let root = project(node, state: initialState) else {
+                // The read-only walk never advances the main iterator.
+                return ParsedStructure(materialize(initialState))
+            }
+            return ParsedStructure(root: root, references: referenceDefinitions(in: node, state: initialState))
+        }
+    }
+
+    private typealias NodePointer = UnsafeMutablePointer<cmark_node>
+
+    private static func project(_ node: NodePointer, state: MarkupConverterState) -> ParsedStructure.Node? {
+        var children = [ParsedStructure.Node]()
+        var current = cmark_node_first_child(node)
+        while let child = current {
+            guard let result = project(child, state: state) else { return nil }
+            children.append(result)
+            current = cmark_node_next(child)
+        }
+
+        let kind: ParsedStructure.Kind
+        if cmark_node_get_syntax_extension(node) != nil {
+            guard let extended = extensionKind(node, children: &children) else { return nil }
+            kind = extended
+        } else {
+            guard let basic = coreKind(node) else { return nil }
+            kind = basic
+        }
+        return ParsedStructure.Node(kind, range: state.range(node), children: children)
+    }
+
+    // Only built-in types with no extension have an unambiguous numeric ID.
+    // In particular an ordinary item and a checkbox can share CMARK_NODE_ITEM.
+    private static func coreKind(_ node: NodePointer) -> ParsedStructure.Kind? {
+        switch cmark_node_get_type(node) {
+        case CMARK_NODE_DOCUMENT: return .document
+        case CMARK_NODE_BLOCK_QUOTE: return .blockQuote
+        case CMARK_NODE_LIST:
+            switch cmark_node_get_list_type(node) {
+            case CMARK_BULLET_LIST: return .unorderedList
+            case CMARK_ORDERED_LIST: return .orderedList(start: Int(cmark_node_get_list_start(node)))
+            default: return nil
+            }
+        case CMARK_NODE_ITEM: return .listItem(nil)
+        case CMARK_NODE_CODE_BLOCK:
+            return .code(language: nonempty(cmark_node_get_fence_info(node)), body: getLiteralContent(node: node))
+        case CMARK_NODE_HTML_BLOCK: return .htmlBlock
+        case CMARK_NODE_PARAGRAPH: return .paragraph
+        case CMARK_NODE_HEADING:
+            guard let title = headingText(node) else { return nil }
+            return .heading(level: Int(cmark_node_get_heading_level(node)), text: title)
+        case CMARK_NODE_THEMATIC_BREAK: return .thematicBreak
+        case CMARK_NODE_TEXT: return .text
+        case CMARK_NODE_SOFTBREAK, CMARK_NODE_LINEBREAK: return .lineBreak
+        case CMARK_NODE_CODE, CMARK_NODE_HTML_INLINE: return .literal
+        case CMARK_NODE_EMPH, CMARK_NODE_STRONG: return .inline
+        case CMARK_NODE_LINK:
+            return .link(destination: nonempty(cmark_node_get_url(node)), title: nonempty(cmark_node_get_title(node)))
+        case CMARK_NODE_IMAGE:
+            return .image(source: nonempty(cmark_node_get_url(node)), title: nonempty(cmark_node_get_title(node)))
+        default: return nil
+        }
+    }
+
+    private static func nonempty(_ value: UnsafePointer<CChar>?) -> String? {
+        guard let value = value, value.pointee != 0 else { return nil }
+        return String(cString: value)
+    }
+
+    private static func headingText(_ node: NodePointer) -> String? {
+        // A single text child already includes the parser's smart punctuation.
+        if let only = cmark_node_first_child(node), cmark_node_next(only) == nil,
+           cmark_node_get_type(only) == CMARK_NODE_TEXT, cmark_node_get_syntax_extension(only) == nil {
+            return getLiteralContent(node: only)
+        }
+        // Images, code, emphasis and line breaks must keep Heading.plainText.
+        let iterator = cmark_iter_new(node)
+        defer { cmark_iter_free(iterator) }
+        let start = MarkupConverterState(source: nil, iterator: iterator, event: CMARK_EVENT_NONE,
+                                         node: nil, options: [], headerSeen: false, pendingTableBody: nil).next()
+        return try? Heading(convertHeading(start).result).plainText
+    }
+
+    private static func extensionKind(
+        _ node: NodePointer, children: inout [ParsedStructure.Node]
+    ) -> ParsedStructure.Kind? {
+        switch CommonMarkNodeType(rawValue: String(cString: cmark_node_get_type_string(node))) {
+        case .taskListItem:
+            return .listItem(cmark_gfm_extensions_get_tasklist_item_checked(node) ? .checked : .unchecked)
+        case .table:
+            guard let header = children.first,
+                  let firstNode = cmark_node_first_child(node),
+                  cmark_gfm_extensions_get_table_row_is_header(firstNode) != 0 else { return nil }
+            let columns = children.reduce(0) { max($0, $1.children.count) }
+            let rows = Array(children.dropFirst())
+            // Keep the level inserted by convertTable even for a header-only table.
+            children = [header, ParsedStructure.Node(.tablePart, range: nil, children: rows)]
+            return .table(columns: columns, rows: rows.count)
+        case .tableRow, .tableHead: return .tablePart
+        case .tableCell: return .cell
+        case .strikethrough: return .inline
+        default: return nil
+        }
+    }
+}
